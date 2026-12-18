@@ -318,14 +318,48 @@ impl BpeTokenizer {
     /// Decoding each token in isolation via `decode` lossy-converts a partial
     /// codepoint to U+FFFD before it can be completed — batch `decode` is
     /// unaffected because it runs `from_utf8_lossy` ONCE over the full byte run.
-    /// Returning raw bytes lets the caller buffer and flush only the longest
-    /// valid UTF-8 prefix (see `lumen-server` `decode_incremental`).
+    /// See [`Self::decode_incremental`] for streaming across token boundaries.
     pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         if self.model_type == "llama" {
             self.decode_spm_bytes(ids)
         } else {
             self.decode_tiktoken_bytes(ids)
         }
+    }
+
+    /// Decode token `id` onto `bytes` and take the decodable front: every
+    /// complete character, with each invalid sequence replaced by U+FFFD where
+    /// it stands (as a lossy decode of the whole stream does), leaving only the
+    /// start of a character that later bytes may complete.
+    pub fn decode_incremental(&self, bytes: &mut Vec<u8>, id: u32) -> String {
+        bytes.extend_from_slice(&self.decode_bytes(&[id]));
+        let mut out = String::new();
+        let mut start = 0;
+        loop {
+            match std::str::from_utf8(&bytes[start..]) {
+                Ok(rest) => {
+                    out.push_str(rest);
+                    start = bytes.len();
+                    break;
+                }
+                Err(e) => {
+                    let valid = start + e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&bytes[start..valid]).unwrap_or_default());
+                    match e.error_len() {
+                        Some(len) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            start = valid + len;
+                        }
+                        None => {
+                            start = valid;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        bytes.drain(..start);
+        out
     }
 
     /// Apply chat template and return the full prompt string.

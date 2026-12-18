@@ -586,25 +586,7 @@ impl Tokenize for BpeTokenizerAdapter {
     }
 
     fn decode_incremental(&self, state: &mut Vec<u8>, token_id: u32) -> String {
-        let frag_bytes = self.inner.decode_bytes(&[token_id]);
-        state.extend_from_slice(&frag_bytes);
-        match std::str::from_utf8(state) {
-            Ok(_) => {
-                let bytes = std::mem::take(state);
-                String::from_utf8(bytes).unwrap_or_default()
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid == 0 {
-                    String::new()
-                } else {
-                    let head_bytes = state[..valid].to_vec();
-                    let tail = state[valid..].to_vec();
-                    *state = tail;
-                    String::from_utf8(head_bytes).unwrap_or_default()
-                }
-            }
-        }
+        self.inner.decode_incremental(state, token_id)
     }
 
     fn apply_chat_template(&self, system: Option<&str>, user: &str) -> Option<String> {
@@ -1647,6 +1629,51 @@ mod gdn_hybrid;
 #[cfg(test)]
 mod tests {
     use super::parse_args;
+
+    /// An invalid byte streams out as U+FFFD with everything after it, and a
+    /// character split across tokens streams out whole once complete.
+    #[test]
+    fn incremental_decode_consumes_invalid_bytes_and_buffers_split_characters() {
+        use super::{BpeTokenizerAdapter, Tokenize};
+        use lumen_cli::tokenize::BpeTokenizer;
+        use lumen_convert::tokenizer_data::TokenizerData;
+
+        let tokens: Vec<String> = [
+            "<0xF4>", "\n", "abc", "<0xF0>", "<0x9F>", "<0x98>", "<0x80>",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let data = TokenizerData {
+            model_type: "llama".into(),
+            pre_tokenizer: "default".into(),
+            token_types: vec![6, 1, 1, 6, 6, 6, 6],
+            scores: vec![0.0; tokens.len()],
+            tokens,
+            merges: Vec::new(),
+            bos_token_id: 0,
+            eos_token_id: 0,
+            pad_token_id: None,
+            add_bos_token: false,
+            add_eos_token: false,
+            add_space_prefix: false,
+            chat_template: None,
+        };
+        let adapter = BpeTokenizerAdapter {
+            inner: BpeTokenizer::from_tokenizer_data(&data),
+            eos_ids: Vec::new(),
+        };
+        let mut state = Vec::new();
+        let mut decode = |id| adapter.decode_incremental(&mut state, id);
+        assert_eq!(decode(0), "");
+        assert_eq!(decode(1), "\u{FFFD}\n");
+        assert_eq!(decode(2), "abc");
+        for id in 3..6 {
+            assert_eq!(decode(id), "");
+        }
+        assert_eq!(decode(6), "😀");
+        assert!(state.is_empty());
+    }
 
     /// The server's CPU backend is prepared when it is made: on a GDN model it
     /// reports GDN and MoE state before the first forward pass, from either

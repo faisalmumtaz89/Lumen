@@ -127,25 +127,7 @@ impl Tokenize for BpeTokenizerAdapter {
     }
 
     fn decode_incremental(&self, state: &mut Vec<u8>, token_id: u32) -> String {
-        let frag_bytes = self.inner.decode_bytes(&[token_id]);
-        state.extend_from_slice(&frag_bytes);
-        match std::str::from_utf8(state) {
-            Ok(_) => {
-                let bytes = std::mem::take(state);
-                String::from_utf8(bytes).unwrap_or_default()
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid == 0 {
-                    String::new()
-                } else {
-                    let head_bytes = state[..valid].to_vec();
-                    let tail = state[valid..].to_vec();
-                    *state = tail;
-                    String::from_utf8(head_bytes).unwrap_or_default()
-                }
-            }
-        }
+        self.inner.decode_incremental(state, token_id)
     }
 
     fn apply_chat_template(&self, system: Option<&str>, user: &str) -> Option<String> {
