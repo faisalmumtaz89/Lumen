@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once
 
 ## [Unreleased]
 
+## [0.52.1] — 2026-12-18
+
+### Fixed
+
+- **A server reply no longer stops at the first invalid UTF-8 byte.** When a model produced bytes that are not valid
+  UTF-8, `lumen-server` held them and every byte after them, so nothing more of the reply was sent, streamed or not,
+  while generation ran on to its end. Each invalid sequence now becomes U+FFFD (`�`) where it stands, as in
+  `lumen run`, and the reply continues; a character split across tokens is still held until its last byte arrives.
+
 ## [0.52.0] — 2026-11-23
 
 ### Changed
@@ -2403,7 +2412,8 @@ For pre-`0.1.0` commit-level history see the git log. Notable cumulative work:
 
 - Documentation pass (2026-06-02): added the `docs/` tree, `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md`; fixed README hero numbers and the vLLM prefill ratio (2.29× → 2.62×).
 
-[unreleased]: https://github.com/faisalmumtaz89/Lumen/compare/v0.52.0...HEAD
+[unreleased]: https://github.com/faisalmumtaz89/Lumen/compare/v0.52.1...HEAD
+[0.52.1]: https://github.com/faisalmumtaz89/Lumen/compare/v0.52.0...v0.52.1
 [0.52.0]: https://github.com/faisalmumtaz89/Lumen/compare/v0.51.0...v0.52.0
 [0.51.0]: https://github.com/faisalmumtaz89/Lumen/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/faisalmumtaz89/Lumen/compare/v0.49.1...v0.50.0
