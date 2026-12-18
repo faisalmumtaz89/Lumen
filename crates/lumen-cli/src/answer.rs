@@ -79,8 +79,7 @@ impl<'a, O: Write, E: Write> AnswerPrinter<'a, O, E> {
         if tok.stop_token_ids.contains(&id) {
             return;
         }
-        self.pending.extend_from_slice(&tok.decode_bytes(&[id]));
-        let text = take_decodable(&mut self.pending);
+        let text = tok.decode_incremental(&mut self.pending, id);
         if !text.is_empty() {
             self.text(&text);
         }
@@ -197,40 +196,6 @@ impl<'a, O: Write, E: Write> AnswerPrinter<'a, O, E> {
             call.name, call.arguments_json
         );
     }
-}
-
-/// Take the decodable front of `bytes`: every complete character, with each
-/// invalid sequence replaced by U+FFFD where it stands (as a lossy decode of
-/// the whole stream does), leaving only the start of a character that later
-/// bytes may complete.
-fn take_decodable(bytes: &mut Vec<u8>) -> String {
-    let mut out = String::new();
-    let mut start = 0;
-    loop {
-        match std::str::from_utf8(&bytes[start..]) {
-            Ok(rest) => {
-                out.push_str(rest);
-                start = bytes.len();
-                break;
-            }
-            Err(e) => {
-                let valid = start + e.valid_up_to();
-                out.push_str(std::str::from_utf8(&bytes[start..valid]).unwrap_or_default());
-                match e.error_len() {
-                    Some(len) => {
-                        out.push(char::REPLACEMENT_CHARACTER);
-                        start = valid + len;
-                    }
-                    None => {
-                        start = valid;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    bytes.drain(..start);
-    out
 }
 
 #[cfg(test)]

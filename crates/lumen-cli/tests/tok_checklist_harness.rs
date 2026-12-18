@@ -3,8 +3,7 @@
 //!
 //! Covers: CORR-009 (special-token handling), TOK-005 (empty/whitespace at the
 //! tokenizer level), TOK-006 (byte-fallback 0x01-0xFF), TOK-008 (streaming-decode
-//! alignment — replicates the PRODUCTION `BpeTokenizerAdapter::decode_incremental`
-//! algorithm from `crates/lumen-server/src/bin/lumen-server.rs`).
+//! alignment through the production `BpeTokenizer::decode_incremental`).
 //!
 //! Each test loads the real Qwen3.5-9B GGUF tokenizer (the production model) and
 //! reduces every claim to a mechanical predicate per AH-1. Run with:
@@ -23,31 +22,6 @@ fn load() -> BpeTokenizer {
     let tok = lumen_convert::tokenizer_data::extract_tokenizer(&gguf)
         .unwrap_or_else(|| panic!("no tokenizer data in GGUF"));
     BpeTokenizer::from_tokenizer_data(&tok)
-}
-
-/// PRODUCTION streaming decode, copied verbatim from
-/// `BpeTokenizerAdapter::decode_incremental` (lumen-server.rs:349).
-/// Buffers bytes across tokens, flushing only complete UTF-8 prefixes.
-fn decode_incremental(tok: &BpeTokenizer, state: &mut Vec<u8>, token_id: u32) -> String {
-    let frag_bytes = tok.decode_bytes(&[token_id]);
-    state.extend_from_slice(&frag_bytes);
-    match std::str::from_utf8(state) {
-        Ok(_) => {
-            let bytes = std::mem::take(state);
-            String::from_utf8(bytes).unwrap_or_default()
-        }
-        Err(e) => {
-            let valid = e.valid_up_to();
-            if valid == 0 {
-                String::new()
-            } else {
-                let head = state[..valid].to_vec();
-                let tail = state[valid..].to_vec();
-                *state = tail;
-                String::from_utf8(head).unwrap_or_default()
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +185,7 @@ fn tok008_streaming_decode_alignment() {
         let mut state: Vec<u8> = Vec::new();
         let mut streamed = String::new();
         for &id in &ids {
-            let chunk = decode_incremental(&tok, &mut state, id);
+            let chunk = tok.decode_incremental(&mut state, id);
             // AH-1: no chunk may contain a replacement char (mid-codepoint split).
             if chunk.contains('\u{FFFD}') {
                 ffr_total += 1;
