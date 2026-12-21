@@ -155,7 +155,9 @@ pub fn softmax_inplace(logits: &mut [f32]) {
             return;
         }
 
-        // Phase 3: Normalize using NEON multiply (16 floats/iter).
+        // Phase 3: Normalize using NEON multiply (16 floats/iter). The pointer
+        // is taken again: Phase 2's `iter_mut` borrow ended the first one.
+        let ptr = logits.as_mut_ptr();
         let inv_sum = 1.0 / sum;
         let inv_sum_v = vdupq_n_f32(inv_sum);
         i = 0;
