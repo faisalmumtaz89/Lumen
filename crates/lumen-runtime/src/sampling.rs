@@ -649,8 +649,12 @@ fn sample_categorical(probs: &[f32], rng: &mut Xorshift64) -> u32 {
             return i as u32;
         }
     }
-    // Floating-point slack -- fall through to the last index.
-    (probs.len() - 1) as u32
+    // Rounding left the total at or below `r`: the last token with probability
+    // takes the slack, so a token a filter masked to zero is never returned.
+    probs
+        .iter()
+        .rposition(|&p| p > 0.0)
+        .unwrap_or(probs.len() - 1) as u32
 }
 
 #[cfg(test)]
@@ -1231,6 +1235,21 @@ mod tests {
     fn empty_logits_returns_zero() {
         let mut s = Sampler::new(SamplingParams::default());
         assert_eq!(s.sample(&mut []), 0);
+    }
+
+    #[test]
+    fn draw_past_the_total_never_returns_a_zero_probability_token() {
+        // Rounding can leave the cumulative sum below 1; a draw past it must
+        // go to the last token that has probability, not to a masked one.
+        let probs = [0.5f32, 0.25, 0.0];
+        let mut past_total = 0;
+        for seed in 0..64 {
+            if Xorshift64::new(seed).next_f32() >= 0.75 {
+                past_total += 1;
+                assert_eq!(sample_categorical(&probs, &mut Xorshift64::new(seed)), 1);
+            }
+        }
+        assert!(past_total > 0);
     }
 
     #[test]
