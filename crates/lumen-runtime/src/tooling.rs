@@ -2046,6 +2046,22 @@ mod tests {
     }
 
     #[test]
+    fn native_decimal_values_keep_every_digit() {
+        let schemas = Arc::new(ToolSchemas::from_tools(&[schedule_tool()]));
+        let emission = native_call(
+            "schedule_event",
+            &[
+                ("count", "0.9455199068242589"),
+                ("time", r#"{"at":10928588.983213553}"#),
+            ],
+        );
+        let want = r#"{"count":0.9455199068242589,"time":{"at":10928588.983213553}}"#;
+        let parsed = parse_final_with_schemas(&emission, schemas.clone());
+        assert_eq!(parsed.tool_calls[0].arguments_json, want);
+        assert_eq!(stream_chunks(&[emission.as_str()], schemas), want);
+    }
+
+    #[test]
     fn native_string_type_keeps_numeric_looking_value_a_string() {
         // A `string`-typed parameter whose value looks like a number must stay a
         // JSON string — the whole reason the parser is schema-aware.

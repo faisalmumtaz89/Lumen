@@ -80,7 +80,9 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 # `preserve_order` keeps object keys in INSERTION order so `tool | tojson` in the
 # chat template serializes keys in the order the client sent them — byte-matching
 # the reference jinja2 (`json.dumps(sort_keys=False)`), not BTreeMap-sorted.
-serde_json = { version = "1", features = ["preserve_order"] }
+# `float_roundtrip` parses every decimal to its nearest double, so a tool
+# argument such as a coordinate keeps its last digit.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 serde = "1"
 
 [dev-dependencies]
