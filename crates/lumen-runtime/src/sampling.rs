@@ -559,12 +559,8 @@ fn apply_top_k(logits: &mut [f32], k: usize) {
         }
         return;
     }
-    // Find the k-th largest value via a sort on a copy. O(n log n) -- the
-    // spec is correctness-first; a quickselect refactor is a later
-    // optimization.
-    let mut sorted: Vec<f32> = logits.iter().copied().collect();
-    sorted.sort_by(|a, b| b.total_cmp(a)); // descending
-    let cutoff = sorted[k - 1];
+    let mut order = logits.to_vec();
+    let (_, &mut cutoff, _) = order.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
     for v in logits.iter_mut() {
         if v.total_cmp(&cutoff).is_lt() {
             *v = f32::NEG_INFINITY;
@@ -588,21 +584,37 @@ fn apply_top_p_on_logits(logits: &mut [f32], p: f32) {
     let mut probs: Vec<f32> = logits.to_vec();
     softmax_inplace(&mut probs);
 
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a])); // descending by prob
-
+    // Descending by probability, ties by index. The nucleus is a short prefix of
+    // that order for a peaked distribution, so only as much of it is sorted as
+    // the walk reaches: a block at a time, each eight times the last.
+    let mut idx: Vec<u32> = (0..n as u32).collect();
+    let by_prob = |a: &u32, b: &u32| {
+        probs[*b as usize]
+            .total_cmp(&probs[*a as usize])
+            .then(a.cmp(b))
+    };
+    let mut rest = idx.as_mut_slice();
+    let mut block = 1024;
     let mut cum = 0.0f32;
-    let mut kept = 0usize;
-    for (rank, &i) in idx.iter().enumerate() {
-        cum += probs[i];
-        kept = rank + 1;
-        if cum >= p {
-            break;
+    while !rest.is_empty() {
+        if block < rest.len() {
+            rest.select_nth_unstable_by(block, by_prob);
         }
-    }
-    // Mask the discarded set in the LOGITS to -inf.
-    for &i in idx.iter().skip(kept) {
-        logits[i] = f32::NEG_INFINITY;
+        let (head, tail) = rest.split_at_mut(block.min(rest.len()));
+        head.sort_unstable_by(by_prob);
+        let reached = head.iter().position(|&i| {
+            cum += probs[i as usize];
+            cum >= p
+        });
+        if let Some(last) = reached {
+            // Mask the discarded set in the LOGITS to -inf.
+            for &i in head[last + 1..].iter().chain(tail.iter()) {
+                logits[i as usize] = f32::NEG_INFINITY;
+            }
+            return;
+        }
+        rest = tail;
+        block *= 8;
     }
 }
 
@@ -850,6 +862,41 @@ mod tests {
         assert_eq!(l[0], f32::NEG_INFINITY);
         assert_eq!(l[2], f32::NEG_INFINITY, "index-2 tie masked");
         assert_eq!(l[3], f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn top_p_keeps_the_same_tokens_as_a_full_sort() {
+        fn reference(logits: &mut [f32], p: f32) {
+            let mut probs = logits.to_vec();
+            softmax_inplace(&mut probs);
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+            let mut cum = 0.0f32;
+            let kept = idx.iter().position(|&i| {
+                cum += probs[i];
+                cum >= p
+            });
+            for &i in idx.iter().skip(kept.map_or(idx.len(), |last| last + 1)) {
+                logits[i] = f32::NEG_INFINITY;
+            }
+        }
+        let mut rng = Xorshift64::new(11);
+        // Sizes on both sides of the first two block ends (1,024 and 9,216).
+        for n in [1, 2, 1023, 1024, 1025, 9215, 9216, 9217, 40_000] {
+            // From peaked to flat; a scale of 0 ties every token.
+            for scale in [40.0, 8.0, 1.0, 0.0] {
+                // Rounding to quarters makes many tokens tie.
+                let logits: Vec<f32> = (0..n)
+                    .map(|_| (rng.next_f32() * scale * 4.0).round() / 4.0)
+                    .collect();
+                for p in [0.0001, 0.1, 0.5, 0.95, 0.9999] {
+                    let (mut got, mut want) = (logits.clone(), logits.clone());
+                    apply_top_p_on_logits(&mut got, p);
+                    reference(&mut want, p);
+                    assert!(got == want, "n {n}, scale {scale}, p {p}");
+                }
+            }
+        }
     }
 
     #[test]
