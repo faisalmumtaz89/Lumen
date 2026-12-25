@@ -86,8 +86,17 @@ pub struct ParsedToolCall {
 /// `35` are indistinguishable in the token stream without it.
 #[derive(Debug, Clone, Default)]
 pub struct ToolSchemas {
-    /// function name -> (parameter name -> JSON Schema `type`).
-    params: HashMap<String, HashMap<String, String>>,
+    /// function name -> (parameter name -> declared type).
+    params: HashMap<String, HashMap<String, ParamType>>,
+}
+
+/// The declared type of one tool parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParamType {
+    /// JSON Schema `type`, without `"null"`.
+    ty: String,
+    /// The schema also admits `null`.
+    nullable: bool,
 }
 
 impl ToolSchemas {
@@ -101,7 +110,7 @@ impl ToolSchemas {
             if let Ok(schema) = serde_json::from_str::<JsonValue>(&t.parameters_json_schema) {
                 if let Some(props) = schema.get("properties").and_then(JsonValue::as_object) {
                     for (name, spec) in props {
-                        if let Some(ty) = schema_scalar_type(spec) {
+                        if let Some(ty) = schema_param_type(spec) {
                             pmap.insert(name.clone(), ty);
                         }
                     }
@@ -113,11 +122,8 @@ impl ToolSchemas {
     }
 
     /// The declared JSON-Schema `type` of `param` on `func`, if known.
-    fn param_type(&self, func: &str, param: &str) -> Option<&str> {
-        self.params
-            .get(func)
-            .and_then(|m| m.get(param))
-            .map(String::as_str)
+    fn param_type(&self, func: &str, param: &str) -> Option<&ParamType> {
+        self.params.get(func).and_then(|m| m.get(param))
     }
 
     /// True when no tool schema is known (the parser falls back to the JSON
@@ -127,23 +133,35 @@ impl ToolSchemas {
     }
 }
 
-/// Extract a scalar JSON-Schema `type` for coercion. Accepts either a plain
-/// string type (`"type": "string"`) or JSON-Schema's array-of-types union
-/// (`"type": ["string", "null"]` — a *nullable* parameter, common in real
-/// tool / MCP schemas), returning the first non-`"null"` member. `anyOf` /
-/// `oneOf` / `$ref` and a missing `type` return `None`, so those parameters
-/// fall to the value heuristic (unchanged behaviour). Resolving the union to
-/// its non-null member is what lets a nullable-`string` param coerce a bare
-/// `35` to the string `"35"` instead of the JSON number `35`.
-fn schema_scalar_type(spec: &JsonValue) -> Option<String> {
+/// The declared type of a parameter, for coercion: a plain `"type": "string"`,
+/// an array of types (`["string", "null"]`, its first non-`"null"` member), or
+/// an `anyOf` / `oneOf` of one typed schema and `{"type": "null"}` (how Pydantic
+/// declares an optional parameter). Every other shape (`$ref`, a union of
+/// several types, no `type`) returns `None`: the value heuristic types it.
+fn schema_param_type(spec: &JsonValue) -> Option<ParamType> {
     match spec.get("type") {
-        Some(JsonValue::String(s)) => Some(s.clone()),
-        Some(JsonValue::Array(members)) => members
-            .iter()
-            .filter_map(JsonValue::as_str)
-            .find(|s| *s != "null")
-            .map(str::to_string),
-        _ => None,
+        Some(JsonValue::String(s)) => Some(ParamType {
+            ty: s.clone(),
+            nullable: false,
+        }),
+        Some(JsonValue::Array(members)) => {
+            let mut types = members.iter().filter_map(JsonValue::as_str);
+            Some(ParamType {
+                ty: types.clone().find(|s| *s != "null")?.to_string(),
+                nullable: types.any(|s| s == "null"),
+            })
+        }
+        _ => {
+            let members = spec.get("anyOf").or_else(|| spec.get("oneOf"))?;
+            let is_null = |m: &&JsonValue| m.get("type").is_some_and(|t| t == "null");
+            match members.as_array()?.as_slice() {
+                [null, typed] | [typed, null] if is_null(&null) => Some(ParamType {
+                    nullable: true,
+                    ..schema_param_type(typed)?
+                }),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -909,6 +927,15 @@ fn parse_native_call_body(body: &str, schemas: Option<&ToolSchemas>) -> Option<P
 /// is ruled out — otherwise that trailing newline leaks into the value.
 const NL_PARAM_CLOSE: &str = "\n</parameter>";
 
+/// Every raw form, through the close, of a value that is `null` once
+/// [`strip_one_surrounding_newline`] has trimmed it.
+const NULL_VALUES: [&str; 4] = [
+    "\nnull\n</parameter>",
+    "\nnull</parameter>",
+    "null\n</parameter>",
+    "null</parameter>",
+];
+
 /// Round `i` down to a UTF-8 character boundary of `s`, so a held-back tail never
 /// splits a multi-byte character (`feed` always receives valid UTF-8).
 fn floor_char_boundary(s: &str, mut i: usize) -> usize {
@@ -928,6 +955,8 @@ enum NativeState {
     ReadFuncName,
     SeekParamOrEnd,
     ReadParamName,
+    /// At the start of a nullable string value: it is `null`, or a string.
+    NullOrString,
     StreamString,
     BufferTyped,
     /// The body is legacy JSON (first non-whitespace byte `{`), which
@@ -943,7 +972,8 @@ enum NativeState {
 /// buffered [`parse_native_call_body`] `arguments_json` byte-for-byte: it reuses
 /// the same [`json_string_into`]/[`json_escape_into`] escaping, the same
 /// [`strip_one_surrounding_newline`] trim, and the same [`coerce_param_value`]
-/// typing. Only `string`-typed parameters stream their value char-by-char; every
+/// typing. Only `string`-typed parameters stream their value char-by-char (a
+/// nullable one once it cannot be `null`); every
 /// other type, and every value with no declared type, is buffered to its close
 /// and coerced exactly as the buffered path (those values are short). A legacy
 /// JSON body never contains `<function=`, so this emits nothing for it.
@@ -981,11 +1011,10 @@ impl NativeStreamer {
         }
     }
 
-    fn param_type(&self) -> Option<String> {
+    fn param_type(&self) -> Option<&ParamType> {
         self.schemas
             .as_ref()
             .and_then(|s| s.param_type(&self.func, &self.param))
-            .map(str::to_string)
     }
 
     /// Longest suffix of `s` that is a prefix of `marker` (markers are ASCII).
@@ -1077,25 +1106,41 @@ impl NativeStreamer {
                         prefix.push(':');
                         self.first_param = false;
                         rest = &rest[e + 1..];
-                        if self.param_type().as_deref() == Some("string") {
-                            prefix.push('"');
-                            out.push(ToolStreamEvent::ArgJsonDelta {
-                                partial_json: prefix,
-                            });
-                            self.leading_nl_pending = true;
-                            self.state = NativeState::StreamString;
-                        } else {
-                            out.push(ToolStreamEvent::ArgJsonDelta {
-                                partial_json: prefix,
-                            });
-                            self.state = NativeState::BufferTyped;
-                        }
+                        self.state = match self.param_type() {
+                            Some(t) if t.ty == "string" && t.nullable => NativeState::NullOrString,
+                            Some(t) if t.ty == "string" => {
+                                prefix.push('"');
+                                NativeState::StreamString
+                            }
+                            _ => NativeState::BufferTyped,
+                        };
+                        self.leading_nl_pending = true;
+                        out.push(ToolStreamEvent::ArgJsonDelta {
+                            partial_json: prefix,
+                        });
                     }
                     None => {
                         self.hold = rest.to_string();
                         return;
                     }
                 },
+                NativeState::NullOrString => {
+                    let after_null = NULL_VALUES.iter().find_map(|v| rest.strip_prefix(v));
+                    let json = if let Some(after) = after_null {
+                        rest = after;
+                        self.state = NativeState::SeekParamOrEnd;
+                        "null"
+                    } else if NULL_VALUES.iter().any(|v| v.starts_with(rest)) {
+                        self.hold = rest.to_string();
+                        return;
+                    } else {
+                        self.state = NativeState::StreamString;
+                        "\""
+                    };
+                    out.push(ToolStreamEvent::ArgJsonDelta {
+                        partial_json: json.to_string(),
+                    });
+                }
                 NativeState::StreamString => {
                     if self.leading_nl_pending && !rest.is_empty() {
                         rest = rest.strip_prefix('\n').unwrap_or(rest);
@@ -1138,7 +1183,7 @@ impl NativeStreamer {
                         // head. Coerce it exactly as the buffered path.
                         self.typed_buf.push_str(&rest[..p]);
                         let val = strip_one_surrounding_newline(&self.typed_buf);
-                        let coerced = coerce_param_value(val, self.param_type().as_deref());
+                        let coerced = coerce_param_value(val, self.param_type());
                         out.push(ToolStreamEvent::ArgJsonDelta {
                             partial_json: coerced.to_string(),
                         });
@@ -1199,9 +1244,18 @@ fn strip_one_surrounding_newline(s: &str) -> &str {
 /// verbatim. When the schema is unknown the value is accepted as JSON only if it
 /// parses to a non-string composite/scalar, else treated as a string — so a
 /// bare `celsius` stays a string while `{...}`/`42`/`true` are typed.
-fn coerce_param_value(value: &str, param_type: Option<&str>) -> JsonValue {
+///
+/// `null` for a nullable parameter is JSON null. `None`, the template's rendering
+/// of a null argument, is too, except for a string, where it can be the text.
+fn coerce_param_value(value: &str, param_type: Option<&ParamType>) -> JsonValue {
     let as_json = || serde_json::from_str::<JsonValue>(value.trim());
-    match param_type {
+    let ty = param_type.map(|t| t.ty.as_str());
+    if param_type.is_some_and(|t| t.nullable)
+        && (value == "null" || ty != Some("string") && matches!(value.trim(), "null" | "None"))
+    {
+        return JsonValue::Null;
+    }
+    match ty {
         Some("string") => JsonValue::String(value.to_string()),
         Some("integer") | Some("number") => as_json()
             .ok()
@@ -2564,5 +2618,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call.arguments_json, r#"{"n":35}"#);
+    }
+
+    /// The arguments of a call with the raw parameter text `raw` for a parameter
+    /// `k` declared as `spec`: parsed whole, and streamed one character at a time.
+    fn native_args(spec: &str, raw: &str) -> (String, String) {
+        let schemas = Arc::new(ToolSchemas::from_tools(&[ToolSchema {
+            name: "f".into(),
+            description: String::new(),
+            parameters_json_schema: format!(
+                r#"{{"type":"object","properties":{{"k":{spec},"z":{{"type":"string"}}}}}}"#
+            ),
+        }]));
+        let emission = format!(
+            "<tool_call>\n<function=f>\n<parameter=k>{raw}</parameter>\n\
+             <parameter=z>\nend\n</parameter>\n</function>\n</tool_call>"
+        );
+        let whole = parse_final_with_schemas(&emission, schemas.clone()).tool_calls[0]
+            .arguments_json
+            .clone();
+        let chars: Vec<String> = emission.chars().map(String::from).collect();
+        let chunks: Vec<&str> = chars.iter().map(String::as_str).collect();
+        (whole, stream_chunks(&chunks, schemas))
+    }
+
+    #[test]
+    fn optional_params_keep_their_declared_type_and_accept_null() {
+        let any_str = r#"{"anyOf":[{"type":"string"},{"type":"null"}],"default":null}"#;
+        let one_str = r#"{"oneOf":[{"type":"null"},{"type":"string"}]}"#;
+        let arr_str = r#"{"type":["string","null"]}"#;
+        let any_int = r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#;
+        let arr_int = r#"{"type":["integer","null"]}"#;
+        let any_bool = r#"{"anyOf":[{"type":"boolean"},{"type":"null"}]}"#;
+        let any_list = r#"{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}"#;
+        let plain_str = r#"{"type":"string"}"#;
+        let plain_int = r#"{"type":"integer"}"#;
+        let union = r#"{"anyOf":[{"type":"integer"},{"type":"string"},{"type":"null"}]}"#;
+        for (spec, raw, want) in [
+            (any_str, "\n35\n", r#""35""#),
+            (one_str, "\n35\n", r#""35""#),
+            (any_str, "\ntrue\n", r#""true""#),
+            (any_str, "\n{\"a\": 1}\n", r#""{\"a\": 1}""#),
+            (any_str, "\nnull\n", "null"),
+            (arr_str, "\nnull\n", "null"),
+            (arr_str, "null", "null"),
+            (arr_str, "\nnull", "null"),
+            (arr_str, "null\n", "null"),
+            (any_str, "\nnullable\n", r#""nullable""#),
+            (any_str, "\nnull\n\n", r#""null\n""#),
+            (any_str, "\n\nnull\n", r#""\nnull""#),
+            (any_str, "\nnull <b>\n", r#""null <b>""#),
+            (any_str, "\nnu\n", r#""nu""#),
+            (any_str, "\n\n", r#""""#),
+            (any_str, "", r#""""#),
+            (any_str, "\nNone\n", r#""None""#),
+            (
+                any_str,
+                "\n\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}\n",
+                "\"\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}\"",
+            ),
+            (any_int, "\n35\n", "35"),
+            (any_int, "\nnull\n", "null"),
+            (arr_int, "\nnull\n", "null"),
+            (arr_int, "\nNone\n", "null"),
+            (any_bool, "\nFalse\n", "false"),
+            (any_bool, "\nnull\n", "null"),
+            (any_list, "\n[\"a\"]\n", r#"["a"]"#),
+            (any_list, "\nNone\n", "null"),
+            (plain_str, "\nnull\n", r#""null""#),
+            (plain_int, "\nnull\n", r#""null""#),
+            (union, "\n35\n", "35"),
+        ] {
+            let want = format!(r#"{{"k":{want},"z":"end"}}"#);
+            let (whole, streamed) = native_args(spec, raw);
+            assert_eq!(whole, want, "whole: {spec} {raw:?}");
+            assert_eq!(streamed, want, "streamed: {spec} {raw:?}");
+        }
     }
 }
